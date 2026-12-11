@@ -3,8 +3,9 @@
 # See the LICENSE file for details.
 
 import logging
+import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from bs4 import BeautifulSoup
 
@@ -43,10 +44,36 @@ def release_lock(lock_id):
     redis_client.delete(lock_id)
 
 
+def get_email_notification_delay():
+    """Minutes an email notification log waits before it is sent (EMAIL_NOTIFICATION_DELAY_MINUTES).
+
+    Gives people time to undo a change, e.g. delete an issue created by mistake,
+    before anyone is emailed about it. Missing, invalid or negative values mean no delay.
+    """
+    try:
+        return max(int(os.environ.get("EMAIL_NOTIFICATION_DELAY_MINUTES", "0")), 0)
+    except ValueError:
+        return 0
+
+
 @shared_task
 def stack_email_notification():
-    # get all email notifications
-    email_notifications = EmailNotificationLog.objects.filter(processed_at__isnull=True).order_by("receiver").values()
+    # get the email notifications that are old enough to be sent
+    cutoff = timezone.now() - timedelta(minutes=get_email_notification_delay())
+    email_notifications = list(
+        EmailNotificationLog.objects.filter(processed_at__isnull=True, created_at__lte=cutoff)
+        .order_by("receiver")
+        .values()
+    )
+
+    # Issues deleted (soft or hard) since the change was logged get no email:
+    # their logs are only marked processed below
+    live_issue_ids = {
+        str(issue_id)
+        for issue_id in Issue.objects.filter(
+            pk__in={notification.get("entity_identifier") for notification in email_notifications}
+        ).values_list("id", flat=True)
+    }
 
     # Create the below format for each of the issues
     # {"issue_id" : { "actor_id1": [ { data }, { data } ], "actor_id2": [ { data }, { data } ] }}
@@ -67,6 +94,9 @@ def stack_email_notification():
         email_notification_ids = {}
         for receiver_notification in receiver_notifications:
             issue_id = receiver_notification.get("entity_identifier")
+            if str(issue_id) not in live_issue_ids:
+                processed_notifications.append(receiver_notification.get("id"))
+                continue
             payload.setdefault(issue_id, {}).setdefault(str(receiver_notification.get("triggered_by_id")), []).append(
                 receiver_notification.get("data")
             )
