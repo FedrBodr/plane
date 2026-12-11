@@ -15,6 +15,7 @@ from django.core.mail import EmailMultiAlternatives, get_connection
 from django.template.loader import render_to_string
 
 # Django imports
+from django.conf import settings
 from django.utils import timezone
 
 # Module imports
@@ -44,16 +45,40 @@ def release_lock(lock_id):
     redis_client.delete(lock_id)
 
 
+# A week. Far above any sensible delay, low enough for timedelta and the database.
+EMAIL_NOTIFICATION_MAX_DELAY_MINUTES = 7 * 24 * 60
+
+
 def get_email_notification_delay():
     """Minutes an email notification log waits before it is sent (EMAIL_NOTIFICATION_DELAY_MINUTES).
 
     Gives people time to undo a change, e.g. delete an issue created by mistake,
-    before anyone is emailed about it. Missing, invalid or negative values mean no delay.
+    before anyone is emailed about it. Unset or empty means no delay. A value that is
+    not a whole non-negative number of minutes is logged as an error and means no delay;
+    values above EMAIL_NOTIFICATION_MAX_DELAY_MINUTES are capped.
     """
-    try:
-        return max(int(os.environ.get("EMAIL_NOTIFICATION_DELAY_MINUTES", "0")), 0)
-    except ValueError:
+    value = os.environ.get("EMAIL_NOTIFICATION_DELAY_MINUTES", "").strip()
+    if not value:
         return 0
+    try:
+        minutes = int(value)
+    except ValueError:
+        minutes = -1
+    if minutes < 0:
+        logging.getLogger("plane.worker").error(
+            "EMAIL_NOTIFICATION_DELAY_MINUTES=%r is not a whole number of minutes >= 0, sending emails without delay",
+            value,
+        )
+        return 0
+    if minutes > EMAIL_NOTIFICATION_MAX_DELAY_MINUTES:
+        logging.getLogger("plane.worker").warning(
+            "EMAIL_NOTIFICATION_DELAY_MINUTES=%s is above %s, using %s",
+            minutes,
+            EMAIL_NOTIFICATION_MAX_DELAY_MINUTES,
+            EMAIL_NOTIFICATION_MAX_DELAY_MINUTES,
+        )
+        return EMAIL_NOTIFICATION_MAX_DELAY_MINUTES
+    return minutes
 
 
 @shared_task
@@ -71,7 +96,11 @@ def stack_email_notification():
     live_issue_ids = {
         str(issue_id)
         for issue_id in Issue.objects.filter(
-            pk__in={notification.get("entity_identifier") for notification in email_notifications}
+            pk__in={
+                notification.get("entity_identifier")
+                for notification in email_notifications
+                if notification.get("entity_name") == "issue"
+            }
         ).values_list("id", flat=True)
     }
 
@@ -94,7 +123,7 @@ def stack_email_notification():
         email_notification_ids = {}
         for receiver_notification in receiver_notifications:
             issue_id = receiver_notification.get("entity_identifier")
-            if str(issue_id) not in live_issue_ids:
+            if receiver_notification.get("entity_name") == "issue" and str(issue_id) not in live_issue_ids:
                 processed_notifications.append(receiver_notification.get("id"))
                 continue
             payload.setdefault(issue_id, {}).setdefault(str(receiver_notification.get("triggered_by_id")), []).append(
@@ -200,8 +229,17 @@ def send_email_notification(issue_id, notification_data, receiver_id, email_noti
             ri = redis_instance()
             base_api = ri.get(str(issue_id)).decode() if ri.get(str(issue_id)) else None
 
+            # The request origin is cached for 10 minutes only (issue_activity), so a
+            # delayed email falls back to the app URL that base_host(is_app=True) returns
+            if not base_api:
+                base_api = settings.APP_BASE_URL or settings.WEB_URL
+
             # Skip if base api is not present
             if not base_api:
+                logging.getLogger("plane.worker").error(
+                    "Email for issue %s not sent: request origin expired and neither APP_BASE_URL nor WEB_URL is set",
+                    issue_id,
+                )
                 return
 
             data = create_payload(notification_data=notification_data)
